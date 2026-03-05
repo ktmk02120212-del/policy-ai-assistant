@@ -328,7 +328,8 @@ ${siteOperators}
 async function callGeminiAPI(userPrompt, systemPrompt) {
   if (!STATE.apiKey) throw new Error('API 키가 설정되지 않았습니다. 사이드바에서 API 키를 입력해주세요.');
 
-  const modelId = STATE.model === 'gemini-2.5-pro' ? 'gemini-2.5-pro-preview-05-06' : 'gemini-2.5-flash-preview-05-20';
+  // 안정(stable) 버전 모델 ID 사용 — preview 날짜 붙이지 않음
+  const modelId = STATE.model === 'gemini-2.5-pro' ? 'gemini-2.5-pro' : 'gemini-2.5-flash';
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelId}:generateContent?key=${STATE.apiKey}`;
 
   STATE.abortController = new AbortController();
@@ -341,7 +342,7 @@ async function callGeminiAPI(userPrompt, systemPrompt) {
       maxOutputTokens: 16384,
       topP: 0.95
     },
-    tools: [{ googleSearch: {} }]
+    tools: [{ google_search: {} }]
   };
 
   const response = await fetch(url, {
@@ -353,16 +354,50 @@ async function callGeminiAPI(userPrompt, systemPrompt) {
 
   if (!response.ok) {
     const err = await response.json().catch(() => ({}));
-    throw new Error(err.error?.message || `API 오류 (${response.status})`);
+    const errMsg = err.error?.message || `API 오류 (${response.status})`;
+    const errDetail = `[${response.status}] ${errMsg}\n\n모델: ${modelId}\nURL: ${url.split('?')[0]}`;
+    appendErrorLog(errDetail);
+    throw new Error(errMsg);
   }
 
   const data = await response.json();
   const candidate = data.candidates?.[0];
-  if (!candidate) throw new Error('응답이 비어있습니다');
+
+  // 응답이 없거나 차단된 경우 처리
+  if (!candidate) {
+    const blockReason = data.promptFeedback?.blockReason || '알 수 없음';
+    const errMsg = `응답이 비어있습니다. (차단 사유: ${blockReason})`;
+    appendErrorLog(errMsg);
+    throw new Error(errMsg);
+  }
+
+  // finishReason 확인 (SAFETY 등으로 중단된 경우)
+  if (candidate.finishReason && candidate.finishReason !== 'STOP' && candidate.finishReason !== 'MAX_TOKENS') {
+    const errMsg = `응답이 완료되지 않았습니다. (사유: ${candidate.finishReason})`;
+    appendErrorLog(errMsg);
+    // 부분 응답이라도 사용 시도
+  }
 
   let text = '';
   if (candidate.content?.parts) {
-    text = candidate.content.parts.map(p => p.text || '').join('');
+    // thinking model은 thought 파트와 text 파트가 분리될 수 있음
+    text = candidate.content.parts
+      .filter(p => p.text !== undefined)
+      .map(p => p.text)
+      .join('');
+  }
+
+  if (!text && candidate.content?.parts) {
+    // thought만 있고 text가 없는 경우 thought 사용
+    text = candidate.content.parts
+      .filter(p => p.thought !== undefined)
+      .map(p => p.thought)
+      .join('');
+  }
+
+  if (!text) {
+    appendErrorLog('API 응답에 텍스트 내용이 없습니다. 응답 구조: ' + JSON.stringify(data).substring(0, 500));
+    throw new Error('API 응답에 텍스트 내용이 없습니다.');
   }
 
   // Extract grounding metadata for source links
@@ -569,6 +604,7 @@ ${STATE.stepResults.insight}
       showToast('분석이 중지되었습니다', 'info');
     } else {
       showToast(`오류: ${error.message}`, 'error');
+      appendErrorLog(`분석 중 오류: ${error.message}`);
     }
   } finally {
     STATE.isRunning = false;
@@ -694,6 +730,7 @@ Google Search를 사용하여 아래 두 정책에 대한 최신 자료를 각�
       showToast('분석이 중지되었습니다', 'info');
     } else {
       showToast(`오류: ${error.message}`, 'error');
+      appendErrorLog(`비교 분석 중 오류: ${error.message}`);
     }
   } finally {
     STATE.isRunning = false;
@@ -862,8 +899,15 @@ function showPipeline() {
 }
 
 function toggleAnalysisButtons(running) {
-  document.getElementById('btnStartAnalysis').classList.toggle('hidden', running);
-  document.getElementById('btnStopAnalysis').classList.toggle('hidden', !running);
+  const startBtn = document.getElementById('btnStartAnalysis');
+  const stopBtn = document.getElementById('btnStopAnalysis');
+  if (running) {
+    startBtn.style.display = 'none';
+    stopBtn.style.display = 'inline-flex';
+  } else {
+    startBtn.style.display = 'inline-flex';
+    stopBtn.style.display = 'none';
+  }
   const compareBtn = document.getElementById('btnStartCompare');
   if (compareBtn) compareBtn.disabled = running;
 }
@@ -1098,4 +1142,46 @@ function escapeHtml(text) {
   const div = document.createElement('div');
   div.textContent = text;
   return div.innerHTML;
+}
+
+// ==========================================
+// 13. ERROR LOG PANEL
+// ==========================================
+function appendErrorLog(message) {
+  const timestamp = new Date().toLocaleTimeString('ko-KR');
+  const logEntry = `[${timestamp}] ${message}`;
+  
+  // Console에도 출력
+  console.error('[Policy AI Error]', message);
+  
+  // 에러 로그 패널이 없으면 생성
+  let panel = document.getElementById('errorLogPanel');
+  if (!panel) {
+    const container = document.querySelector('.max-w-6xl');
+    if (!container) return;
+    
+    panel = document.createElement('div');
+    panel.id = 'errorLogPanel';
+    panel.className = 'bg-red-50 border-2 border-red-200 rounded-2xl p-4 mt-4 fade-in';
+    panel.innerHTML = `
+      <div class="flex items-center justify-between mb-2">
+        <h3 class="text-sm font-bold text-red-700 flex items-center gap-2">
+          <i class="fas fa-triangle-exclamation"></i> 오류 로그
+        </h3>
+        <div class="flex gap-2">
+          <button onclick="document.getElementById('errorLogContent').textContent=''" class="text-xs text-red-400 hover:text-red-600"><i class="fas fa-eraser mr-1"></i>지우기</button>
+          <button onclick="document.getElementById('errorLogPanel').remove()" class="text-xs text-red-400 hover:text-red-600"><i class="fas fa-xmark mr-1"></i>닫기</button>
+        </div>
+      </div>
+      <pre id="errorLogContent" class="text-xs text-red-600 bg-red-100 rounded-lg p-3 max-h-48 overflow-y-auto whitespace-pre-wrap font-mono"></pre>
+      <p class="text-xs text-red-400 mt-2"><i class="fas fa-info-circle mr-1"></i>API 키가 올바른지, Google AI Studio에서 Search 기능이 활성화되어 있는지 확인하세요.</p>
+    `;
+    container.appendChild(panel);
+  }
+  
+  const content = document.getElementById('errorLogContent');
+  if (content) {
+    content.textContent += (content.textContent ? '\n\n' : '') + logEntry;
+    content.scrollTop = content.scrollHeight;
+  }
 }
